@@ -1,0 +1,386 @@
+{
+  "name": "Multi-client AI requests through Prune (per-client caps + signed receipts)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Multi-client AI requests through Prune\n\nSetup (about 2 minutes):\n1. In Prune (app.withprune.com), save your provider key under Connect > Providers and create a Prune API key (starts with prune_).\n2. In n8n, create a Header Auth credential named \"Prune API key\": Name = Authorization, Value = Bearer prune_...\n3. Optional: create a Header Auth credential named \"Agency alert webhook auth\" if your alert endpoint needs auth. Otherwise leave the alert node without auth.\n4. Set the monthly hard budget for each client in the Prune dashboard (customer budgets).\n\nEach client system POSTs to the webhook with JSON: { \"client_id\": \"acme\", \"messages\": [...], \"model\": \"gpt-4o-mini\" }\n\nEvery request goes to https://api.withprune.com/v1/chat/completions with X-Prune-Customer-Id set to that client. If the client's hard budget is used up, Prune returns 429 with code customer_budget. The workflow then alerts the agency and replies 429 to the caller instead of failing silently.\n\nOptional: send \"shadow\": true in the webhook body to add X-Prune-Shadow: true (dry run that leaves the upstream request unchanged).",
+        "height": 520,
+        "width": 460
+      },
+      "id": "b7c1a0e2-0001-4a11-9c01-000000000001",
+      "name": "Setup notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "prune-client-ai",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "b7c1a0e2-0002-4a11-9c01-000000000002",
+      "name": "Client request webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "6f1d2c3b-4a59-4e8f-9b07-2d1c5e8a7f10"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pull the client id and chat payload out of the incoming webhook.\n// Accepts client_id in the JSON body, the query string, or an X-Client-Id header.\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json || {};\n  const body = (j.body && typeof j.body === 'object') ? j.body : j;\n  const query = j.query || {};\n  const headers = j.headers || {};\n  const rawId = body.client_id ?? body.clientId ?? query.client_id ?? headers['x-client-id'] ?? '';\n  const clientId = String(rawId).trim().slice(0, 128);\n  const messages = Array.isArray(body.messages) ? body.messages : null;\n  const shadow = body.shadow === true || String(body.shadow).toLowerCase() === 'true';\n  out.push({\n    json: {\n      client_id: clientId,\n      valid: Boolean(clientId) && Boolean(messages),\n      shadow,\n      prune_body: {\n        model: body.model || 'gpt-4o-mini',\n        messages: messages || [],\n        ...(body.max_tokens ? { max_tokens: body.max_tokens } : {}),\n        ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {})\n      }\n    }\n  });\n}\nreturn out;"
+      },
+      "id": "b7c1a0e2-0003-4a11-9c01-000000000003",
+      "name": "Read client id and payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c0ffee00-0001-4a11-9c01-000000000010",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b7c1a0e2-0004-4a11-9c01-000000000004",
+      "name": "Has client id and messages?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.withprune.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Prune-Customer-Id",
+              "value": "={{ $json.client_id }}"
+            },
+            {
+              "name": "X-Prune-Shadow",
+              "value": "={{ $json.shadow ? 'true' : 'false' }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.prune_body) }}",
+        "options": {
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "b7c1a0e2-0005-4a11-9c01-000000000005",
+      "name": "Send through Prune",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        -100
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_PRUNE_CREDENTIAL_ID",
+          "name": "Prune API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Classify the Prune response and pull out the receipt details.\nconst src = $('Read client id and payload').item.json;\nconst out = [];\nfor (const item of $input.all()) {\n  const r = item.json || {};\n  const status = Number(r.statusCode ?? r.status ?? 0);\n  const headers = r.headers || {};\n  let body = r.body !== undefined ? r.body : r;\n  if (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = { raw: body }; } }\n  const detail = body && typeof body === 'object' ? (body.detail ?? body.error ?? body) : {};\n  const code = (detail && typeof detail === 'object' && detail.code) || headers['x-prune-shield-code'] || '';\n  const meta = body && typeof body === 'object' ? body.prune_metadata : undefined;\n\n  let outcome = 'ok';\n  if (status === 0) outcome = 'network_error';\n  else if (status === 429 && (code === 'customer_budget' || headers['x-prune-shield-code'] === 'customer_budget')) outcome = 'client_budget_cap';\n  else if (status === 429) outcome = 'rate_or_shield_limit';\n  else if (status === 402) outcome = 'prune_plan_limit';\n  else if (status === 401 || status === 403) outcome = 'prune_key_rejected';\n  else if (status >= 400) outcome = 'upstream_or_request_error';\n\n  const message = body && Array.isArray(body.choices) && body.choices[0] && body.choices[0].message\n    ? body.choices[0].message.content\n    : null;\n\n  out.push({\n    json: {\n      client_id: src.client_id,\n      shadow: src.shadow,\n      status,\n      outcome,\n      ok: outcome === 'ok',\n      alert_agency: outcome !== 'ok',\n      reply: message,\n      usage: body && body.usage ? body.usage : null,\n      completion_id: body && body.id ? body.id : null,\n      receipt_request_id: meta && meta.receipt_request_id ? meta.receipt_request_id : (body && body.id ? body.id : null),\n      receipt_signed_at: (meta && meta.receipt_signed_at) || headers['x-prune-receipt-signed-at'] || null,\n      receipt_signature: (meta && meta.receipt_signature) || headers['x-prune-receipt-signature'] || null,\n      receipt: meta || null,\n      shadow_mode: headers['x-prune-shadow'] === 'true' || Boolean(meta && meta.shadow_mode),\n      budget_cap_usd: detail && typeof detail === 'object' ? detail.cap_usd ?? null : null,\n      budget_spent_usd: detail && typeof detail === 'object' ? detail.spent_usd ?? null : null,\n      error_detail: outcome === 'ok' ? null : detail,\n      at: new Date().toISOString()\n    }\n  });\n}\nreturn out;"
+      },
+      "id": "b7c1a0e2-0006-4a11-9c01-000000000006",
+      "name": "Classify response and read receipt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c0ffee00-0002-4a11-9c01-000000000011",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b7c1a0e2-0007-4a11-9c01-000000000007",
+      "name": "Succeeded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One log line per successful request: client, receipt id, signature time.\nfor (const item of $input.all()) {\n  const j = item.json;\n  console.log(JSON.stringify({\n    event: 'prune_request_ok',\n    client_id: j.client_id,\n    receipt_request_id: j.receipt_request_id,\n    receipt_signed_at: j.receipt_signed_at,\n    receipt_signed: Boolean(j.receipt_signature),\n    shadow_mode: j.shadow_mode,\n    at: j.at\n  }));\n}\nreturn $input.all();"
+      },
+      "id": "b7c1a0e2-0008-4a11-9c01-000000000008",
+      "name": "Log signed receipt id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, client_id: $json.client_id, reply: $json.reply, usage: $json.usage, receipt_request_id: $json.receipt_request_id, receipt_signed_at: $json.receipt_signed_at, shadow_mode: $json.shadow_mode }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "b7c1a0e2-0009-4a11-9c01-000000000009",
+      "name": "Reply to client",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://example.com/agency-alerts",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ event: $json.outcome, client_id: $json.client_id, status: $json.status, budget_cap_usd: $json.budget_cap_usd, budget_spent_usd: $json.budget_spent_usd, detail: $json.error_detail, at: $json.at, hint: $json.outcome === 'client_budget_cap' ? 'Client hit the monthly hard budget in Prune. Raise the budget in the Prune dashboard or wait for next month.' : 'Check the Prune dashboard Requests page for this client.' }) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "neverError": true,
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "b7c1a0e2-0010-4a11-9c01-000000000010",
+      "name": "Alert agency",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        20
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, client_id: $('Classify response and read receipt').item.json.client_id, reason: $('Classify response and read receipt').item.json.outcome, message: $('Classify response and read receipt').item.json.outcome === 'client_budget_cap' ? 'This client has reached its monthly AI budget. The agency has been notified.' : 'The AI request could not be completed. The agency has been notified.' }) }}",
+        "options": {
+          "responseCode": "={{ $('Classify response and read receipt').item.json.outcome === 'client_budget_cap' ? 429 : ($('Classify response and read receipt').item.json.status === 402 ? 402 : 502) }}"
+        }
+      },
+      "id": "b7c1a0e2-0011-4a11-9c01-000000000011",
+      "name": "Reply with cap or error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, reason: 'bad_request', message: 'Send JSON with client_id and a messages array.' }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "b7c1a0e2-0012-4a11-9c01-000000000012",
+      "name": "Reply 400 missing fields",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        140
+      ]
+    }
+  ],
+  "connections": {
+    "Client request webhook": {
+      "main": [
+        [
+          {
+            "node": "Read client id and payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read client id and payload": {
+      "main": [
+        [
+          {
+            "node": "Has client id and messages?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has client id and messages?": {
+      "main": [
+        [
+          {
+            "node": "Send through Prune",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply 400 missing fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send through Prune": {
+      "main": [
+        [
+          {
+            "node": "Classify response and read receipt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify response and read receipt": {
+      "main": [
+        [
+          {
+            "node": "Succeeded?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Succeeded?": {
+      "main": [
+        [
+          {
+            "node": "Log signed receipt id",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert agency",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log signed receipt id": {
+      "main": [
+        [
+          {
+            "node": "Reply to client",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert agency": {
+      "main": [
+        [
+          {
+            "node": "Reply with cap or error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}
